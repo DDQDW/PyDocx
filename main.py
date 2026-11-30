@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import html
 import io
@@ -25,8 +26,10 @@ except ImportError:
 DEFAULT_REL_SAVE_DIR = "Documents/PyDocx"
 ANDROID_STORAGE_ROOT = "/storage/emulated/0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STORAGE_DATA_DIR = os.getenv("FLET_APP_STORAGE_DATA") or APP_DIR
+STORAGE_TEMP_DIR = os.getenv("FLET_APP_STORAGE_TEMP") or os.getenv("FLET_APP_STORAGE_DATA") or tempfile.gettempdir()
 ASSETS_DIR = os.path.join(APP_DIR, "assets")
-FALLBACK_DIR = os.path.join(APP_DIR, "generated_docs")
+FALLBACK_DIR = os.path.join(STORAGE_DATA_DIR, "generated_docs")
 FONT_PATH = os.path.join(ASSETS_DIR, "DejaVuSans.ttf")
 ICON_PATH = os.path.join(ASSETS_DIR, "icon.png")
 GENERATED_EXTENSIONS = (".docx", ".pptx", ".xlsx", ".pdf", ".txt", ".md", ".html", ".csv", ".json")
@@ -103,10 +106,15 @@ def _is_cache_or_temp_dir(path_dir):
 
 def _settings_file_candidates():
     home = os.path.expanduser("~")
-    return [
-        os.path.join(home, ".pydocx_settings.json"),
-        os.path.join(APP_DIR, "pydocx_settings.json"),
-    ]
+    return list(
+        dict.fromkeys(
+            [
+                os.path.join(STORAGE_DATA_DIR, "pydocx_settings.json"),
+                os.path.join(home, ".pydocx_settings.json"),
+                os.path.join(APP_DIR, "pydocx_settings.json"),
+            ]
+        )
+    )
 
 
 def load_app_settings():
@@ -187,11 +195,18 @@ def save_file_to_target(filename, content_bytes_or_path, is_binary=True, target_
         saved_path = candidate
         in_target_dir = True
     except Exception:
-        ensure_dir(FALLBACK_DIR)
-        candidate = os.path.join(FALLBACK_DIR, safe_name)
-        with open(candidate, "wb") as f:
-            f.write(data_bytes)
-        saved_path = candidate
+        for alt_dir in (FALLBACK_DIR, os.path.join(STORAGE_TEMP_DIR, "generated_docs")):
+            try:
+                ensure_dir(alt_dir)
+                candidate = os.path.join(alt_dir, safe_name)
+                with open(candidate, "wb") as f:
+                    f.write(data_bytes)
+                saved_path = candidate
+                break
+            except Exception:
+                continue
+        if not saved_path:
+            saved_path = safe_name
         in_target_dir = False
 
     _record_created_file(safe_name, data_bytes, saved_path, in_target_dir)
@@ -542,14 +557,22 @@ def _extract_python_blocks_from_markdown(raw_code):
     return "\n\n".join(b.strip() for b in blocks if b.strip())
 
 
-def _snapshot_dir(target_dir):
+def _snapshot_dir(target_dir, recursive=False):
     snap = {}
     try:
-        for name in os.listdir(target_dir):
-            full = os.path.join(target_dir, name)
-            if os.path.isfile(full):
-                st = os.stat(full)
-                snap[full] = (st.st_mtime_ns, st.st_size)
+        if recursive:
+            for root, _, files in os.walk(target_dir):
+                for name in files:
+                    full = os.path.join(root, name)
+                    if os.path.isfile(full):
+                        st = os.stat(full)
+                        snap[full] = (st.st_mtime_ns, st.st_size)
+        else:
+            for name in os.listdir(target_dir):
+                full = os.path.join(target_dir, name)
+                if os.path.isfile(full):
+                    st = os.stat(full)
+                    snap[full] = (st.st_mtime_ns, st.st_size)
     except Exception:
         pass
     return snap
@@ -597,135 +620,145 @@ def _looks_like_executable_script(raw_text, source_name=""):
     return False
 
 
-def execute_user_script(
-    code,
-    log_output,
-    target_dir,
-    source_path="",
-    on_files_ready=None,
-):
-    def run():
-        old_stdout = sys.stdout
-        old_cwd = os.getcwd()
-        _pop_recent_created_files()
+def run_user_script_sync(code, target_dir, source_path="", on_log=None):
+    logs = []
 
-        target_dir_norm = os.path.normpath(target_dir)
-        staging_dir = None
-        if _dir_is_writable(target_dir_norm):
-            work_dir = target_dir_norm
-        else:
-            staging_dir = tempfile.mkdtemp(prefix="pydocx_run_")
-            work_dir = staging_dir
-
-        switched_cwd = False
-        try:
-            os.chdir(work_dir)
-            switched_cwd = True
-        except Exception:
-            switched_cwd = False
-
-        watch_dirs = list(dict.fromkeys([work_dir, os.getcwd(), old_cwd, APP_DIR, target_dir_norm]))
-        before = {}
-        for d in watch_dirs:
-            before.update(_snapshot_dir(d))
-
-        try:
-            code_to_run = str(code or "")
+    def emit(msg):
+        text_msg = str(msg)
+        logs.append(text_msg)
+        if on_log:
             try:
-                compile(code_to_run, "<script>", "exec")
-            except SyntaxError:
-                extracted = _extract_python_blocks_from_markdown(code_to_run)
-                if extracted:
-                    log_output("ℹ️ Обнаружены блоки кода в Markdown — выполняю код из блоков.")
-                    code_to_run = extracted
+                on_log(text_msg)
+            except Exception:
+                pass
 
-            namespace = {
-                "__name__": "__main__",
-                "__file__": source_path or os.path.join(work_dir, "script.py"),
-                "__builtins__": __builtins__,
-                "create_docx": lambda t, txt, lst, tbl, fn: create_docx(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
-                "create_pptx": lambda t, txt, lst, fn: create_pptx(t, txt, lst, fn, target_dir=target_dir_norm),
-                "create_xlsx": lambda tbl, fn: create_xlsx(tbl, fn, target_dir=target_dir_norm),
-                "create_pdf": lambda t, txt, lst, fn: create_pdf(t, txt, lst, fn, target_dir=target_dir_norm),
-                "create_txt": lambda t, txt, lst, tbl, fn: create_txt(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
-                "create_md": lambda t, txt, lst, tbl, fn: create_md(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
-                "create_html": lambda t, txt, lst, tbl, fn: create_html(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
-                "create_from_text": lambda raw, fmt="docx", fn="layout": create_from_text(raw, fmt, fn, target_dir=target_dir_norm),
-                "parse_layout": parse_layout_from_text,
-                "save_file_to_download": lambda fn, data, is_binary=True: save_file_to_target(fn, data, is_binary=is_binary, target_dir=target_dir_norm),
-                "save_file": lambda fn, data, is_binary=True: save_file_to_target(fn, data, is_binary=is_binary, target_dir=target_dir_norm),
-                "SAVE_DIR": target_dir_norm,
-                "DOWNLOAD_DIR": target_dir_norm,
-                "SOURCE_FILE": source_path or "",
-                "SOURCE_DIR": os.path.dirname(source_path) if source_path else "",
-                "SOURCE_TEXT": str(code or ""),
-                "os": os,
-                "json": json,
-                "csv": csv,
-                "re": re,
-                "print": lambda *args, **kwargs: log_output(f"[PRINT] {' '.join(map(str, args))}"),
-            }
-            sys.stdout = io.StringIO()
-            exec(code_to_run, namespace)
-            output = sys.stdout.getvalue()
-            if output:
-                log_output(f"Вывод скрипта:\n{output}")
+    old_stdout = sys.stdout
+    old_cwd = os.getcwd()
+    _pop_recent_created_files()
 
-            recorded = _pop_recent_created_files()
-            recorded_names = {item["filename"] for item in recorded}
+    target_dir_norm = os.path.normpath(target_dir)
+    staging_dir = None
+    if _dir_is_writable(target_dir_norm):
+        work_dir = target_dir_norm
+    else:
+        ensure_dir(STORAGE_TEMP_DIR)
+        staging_dir = tempfile.mkdtemp(prefix="pydocx_run_", dir=STORAGE_TEMP_DIR)
+        work_dir = staging_dir
 
-            for d in watch_dirs:
-                for full_path, stat_val in _snapshot_dir(d).items():
-                    if full_path not in before or before[full_path] != stat_val:
-                        fname = os.path.basename(full_path)
-                        if fname.lower().endswith(GENERATED_EXTENSIONS) and fname not in recorded_names:
-                            if os.path.normpath(d) == target_dir_norm and staging_dir is None:
-                                with open(full_path, "rb") as fp:
-                                    data = fp.read()
-                                recorded.append(
-                                    {
-                                        "filename": fname,
-                                        "bytes": data,
-                                        "path": full_path,
-                                        "in_target_dir": True,
-                                    }
-                                )
-                            else:
-                                save_file_to_target(
-                                    fname,
-                                    full_path,
-                                    is_binary=False,
-                                    target_dir=target_dir_norm,
-                                )
-                                recorded.extend(_pop_recent_created_files())
-                            recorded_names.add(fname)
+    switched_cwd = False
+    try:
+        os.chdir(work_dir)
+        switched_cwd = True
+    except Exception:
+        switched_cwd = False
 
+    work_real = os.path.realpath(work_dir)
+    watch_dirs = list(
+        dict.fromkeys([work_dir, work_real, os.getcwd(), old_cwd, APP_DIR, STORAGE_DATA_DIR, target_dir_norm])
+    )
+    before = {}
+    for d in watch_dirs:
+        before.update(_snapshot_dir(d, recursive=(d in (work_dir, work_real))))
+
+    recorded = []
+    try:
+        code_to_run = str(code or "")
+        try:
+            compile(code_to_run, "<script>", "exec")
+        except SyntaxError:
+            extracted = _extract_python_blocks_from_markdown(code_to_run)
+            if extracted:
+                emit("ℹ️ Обнаружены блоки кода в Markdown — выполняю код из блоков.")
+                code_to_run = extracted
+
+        namespace = {
+            "__name__": "__main__",
+            "__file__": source_path or os.path.join(work_dir, "script.py"),
+            "__builtins__": __builtins__,
+            "create_docx": lambda t, txt, lst, tbl, fn: create_docx(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
+            "create_pptx": lambda t, txt, lst, fn: create_pptx(t, txt, lst, fn, target_dir=target_dir_norm),
+            "create_xlsx": lambda tbl, fn: create_xlsx(tbl, fn, target_dir=target_dir_norm),
+            "create_pdf": lambda t, txt, lst, fn: create_pdf(t, txt, lst, fn, target_dir=target_dir_norm),
+            "create_txt": lambda t, txt, lst, tbl, fn: create_txt(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
+            "create_md": lambda t, txt, lst, tbl, fn: create_md(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
+            "create_html": lambda t, txt, lst, tbl, fn: create_html(t, txt, lst, tbl, fn, target_dir=target_dir_norm),
+            "create_from_text": lambda raw, fmt="docx", fn="layout": create_from_text(raw, fmt, fn, target_dir=target_dir_norm),
+            "parse_layout": parse_layout_from_text,
+            "save_file_to_download": lambda fn, data, is_binary=True: save_file_to_target(fn, data, is_binary=is_binary, target_dir=target_dir_norm),
+            "save_file": lambda fn, data, is_binary=True: save_file_to_target(fn, data, is_binary=is_binary, target_dir=target_dir_norm),
+            "SAVE_DIR": work_dir,
+            "DOWNLOAD_DIR": work_dir,
+            "SOURCE_FILE": source_path or "",
+            "SOURCE_DIR": os.path.dirname(source_path) if source_path else "",
+            "SOURCE_TEXT": str(code or ""),
+            "os": os,
+            "json": json,
+            "csv": csv,
+            "re": re,
+            "print": lambda *args, **kwargs: emit(f"[PRINT] {' '.join(map(str, args))}"),
+        }
+        sys.stdout = io.StringIO()
+        exec(code_to_run, namespace)
+        output = sys.stdout.getvalue()
+        if output:
+            emit(f"Вывод скрипта:\n{output.rstrip()}")
+
+        recorded = _pop_recent_created_files()
+        recorded_names = {item["filename"] for item in recorded}
+
+        for d in watch_dirs:
+            is_work = d in (work_dir, work_real)
+            for full_path, stat_val in _snapshot_dir(d, recursive=is_work).items():
+                if full_path not in before or before[full_path] != stat_val:
+                    fname = os.path.basename(full_path)
+                    if fname.lower().endswith(GENERATED_EXTENSIONS) and fname not in recorded_names:
+                        if os.path.normpath(os.path.dirname(full_path)) == target_dir_norm and staging_dir is None:
+                            with open(full_path, "rb") as fp:
+                                data = fp.read()
+                            recorded.append(
+                                {
+                                    "filename": fname,
+                                    "bytes": data,
+                                    "path": full_path,
+                                    "in_target_dir": True,
+                                }
+                            )
+                        else:
+                            save_file_to_target(
+                                fname,
+                                full_path,
+                                is_binary=False,
+                                target_dir=target_dir_norm,
+                            )
+                            recorded.extend(_pop_recent_created_files())
+                        recorded_names.add(fname)
+
+        if not recorded:
+            emit("ℹ️ Скрипт не создал файлов (поддерживаются .docx, .pdf, .pptx, .xlsx, .txt, .md, .html).")
+        else:
             for item in recorded:
                 if item["in_target_dir"]:
-                    log_output(f"📁 Сохранено: {item['path']}")
+                    emit(f"📁 Сохранено: {item['path']}")
                 else:
-                    log_output(
-                        f"⚠️ Сохранено во внутреннюю память ({item['path']}). "
-                        f"Нажмите «Сохранить {item['filename']} в...»."
+                    emit(
+                        f"⚠️ Нет прямого доступа к {target_dir_norm}. "
+                        f"Файл {item['filename']} готов во внутренней памяти — нажмите «Сохранить {item['filename']} в...»."
                     )
 
-            if on_files_ready and recorded:
-                on_files_ready(recorded)
+        emit("✅ Скрипт выполнен успешно.")
+    except Exception as e:
+        emit(f"❌ Ошибка: {e}\n{traceback.format_exc()}")
+    finally:
+        sys.stdout = old_stdout
+        if switched_cwd:
+            try:
+                os.chdir(old_cwd)
+            except Exception:
+                pass
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
-            log_output("✅ Скрипт выполнен успешно.")
-        except Exception as e:
-            log_output(f"❌ Ошибка: {e}\n{traceback.format_exc()}")
-        finally:
-            sys.stdout = old_stdout
-            if switched_cwd:
-                try:
-                    os.chdir(old_cwd)
-                except Exception:
-                    pass
-            if staging_dir:
-                shutil.rmtree(staging_dir, ignore_errors=True)
-
-    threading.Thread(target=run, daemon=True).start()
+    return logs, recorded
 
 
 def main(page: ft.Page):
@@ -823,31 +856,51 @@ def main(page: ft.Page):
     def show_snack(msg):
         page.show_dialog(ft.SnackBar(ft.Text(msg)))
 
-    def make_export_button(item):
+    def _read_picked_text(picked_file):
+        if getattr(picked_file, "path", None) and os.path.exists(picked_file.path):
+            with open(picked_file.path, "r", encoding="utf-8", errors="replace") as fp:
+                return fp.read()
+        raw_bytes = getattr(picked_file, "bytes", None)
+        if raw_bytes is not None:
+            return bytes(raw_bytes).decode("utf-8", errors="replace")
+        return None
+
+    def make_export_button(item, log_target=None):
         async def on_save_click(e):
             try:
+                data_bytes = item.get("bytes")
+                if not data_bytes and item.get("path") and os.path.exists(item["path"]):
+                    with open(item["path"], "rb") as fp:
+                        data_bytes = fp.read()
                 saved = await file_picker.save_file(
                     dialog_title="Сохранить документ",
                     file_name=item["filename"],
-                    src_bytes=item["bytes"],
+                    src_bytes=bytes(data_bytes or b""),
                 )
                 if saved:
-                    show_snack(f"Сохранено: {saved}")
+                    msg = f"Сохранено: {saved}"
+                    show_snack(msg)
+                    if log_target is not None:
+                        log_target.value += f"📁 Экспортировано: {saved}\n"
+                        page.update()
                 else:
                     show_snack(f"Выбор пути для {item['filename']} завершён.")
             except Exception as ex:
                 show_snack(f"Ошибка сохранения: {ex}")
+                if log_target is not None:
+                    log_target.value += f"❌ Ошибка экспорта: {ex}\n"
+                    page.update()
 
         return ft.Button(
             content=f"Сохранить {item['filename']} в...",
-            icon=ft.Icons.SAVE_ALT if is_desktop else None,
+            icon=ft.Icons.SAVE_ALT if is_desktop else ft.Icons.SAVE_ALT,
             on_click=on_save_click,
             bgcolor="#eef4fc",
             color=PRIMARY_COLOR,
         )
 
-    def populate_save_buttons(row_control, items):
-        row_control.controls = [make_export_button(item) for item in items]
+    def populate_save_buttons(row_control, items, log_target=None):
+        row_control.controls = [make_export_button(item, log_target=log_target) for item in items]
         page.update()
 
     script_log = ft.Text(
@@ -923,20 +976,30 @@ def main(page: ft.Page):
     reset_script_source_btn.visible = False
 
     async def pick_script_file(e):
-        files = await file_picker.pick_files(
-            allow_multiple=False,
-            allowed_extensions=SCRIPT_ALLOWED_EXTENSIONS,
-        )
+        if is_android:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.ANY,
+                with_data=True,
+            )
+        else:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=SCRIPT_ALLOWED_EXTENSIONS,
+                with_data=True,
+            )
         if files:
             f = files[0]
-            if f.path and os.path.exists(f.path):
-                with open(f.path, "r", encoding="utf-8", errors="replace") as fp:
-                    script_code_field.value = fp.read()
-                parent_dir = os.path.dirname(f.path)
+            content = _read_picked_text(f)
+            if content is not None:
+                script_code_field.value = content
+                file_path = getattr(f, "path", "") or ""
+                parent_dir = os.path.dirname(file_path) if file_path else ""
                 is_cache = _is_cache_or_temp_dir(parent_dir)
                 script_source.update(
                     {
-                        "path": f.path,
+                        "path": file_path,
                         "dir": parent_dir,
                         "name": f.name,
                         "is_cache": is_cache,
@@ -945,12 +1008,14 @@ def main(page: ft.Page):
                 refresh_source_banners()
                 script_log.value = f"Загружен файл: {f.name}\n"
                 page.update()
+            else:
+                show_snack(f"Не удалось прочитать файл {f.name}")
 
     def clear_script_editor(e):
         script_code_field.value = ""
         reset_script_source()
 
-    def run_script(e):
+    async def run_script(e):
         target_dir, is_src_dir = get_effective_target_dir(script_source)
         script_log.value = f"Выполнение... (целевая папка: {target_dir})\n"
         if script_source["name"] and script_source["is_cache"] and settings["save_next_to_source"]:
@@ -962,13 +1027,23 @@ def main(page: ft.Page):
             script_log.value += f"ℹ️ Активно сохранение рядом с исходным файлом: {target_dir}\n"
         script_save_buttons.controls = []
         page.update()
-        execute_user_script(
+
+        logs, recorded = await asyncio.to_thread(
+            run_user_script_sync,
             script_code_field.value,
-            log_to_ui,
-            target_dir=target_dir,
-            source_path=script_source["path"],
-            on_files_ready=lambda items: populate_save_buttons(script_save_buttons, items),
+            target_dir,
+            script_source["path"],
         )
+        if logs:
+            script_log.value += "\n".join(logs) + "\n"
+        if recorded:
+            populate_save_buttons(script_save_buttons, recorded, log_target=script_log)
+            if any(not item["in_target_dir"] for item in recorded):
+                show_snack(f"Файл готов! Нажмите «Сохранить {recorded[0]['filename']} в...»")
+            else:
+                show_snack(f"Сохранено: {recorded[0]['filename']}")
+        else:
+            page.update()
 
     script_actions_row = ft.Row(
         controls=[
@@ -1029,8 +1104,8 @@ def main(page: ft.Page):
                         expand=2,
                         controls=[
                             ft.Text("Лог выполнения и экспорт", size=16, weight=ft.FontWeight.BOLD, color=TEXT_COLOR),
-                            script_log_box,
                             script_save_buttons,
+                            script_log_box,
                         ],
                     ),
                 ],
@@ -1047,10 +1122,10 @@ def main(page: ft.Page):
                     script_source_bar,
                     script_code_field,
                     script_actions_row,
+                    script_save_buttons,
                     ft.Divider(color=DIVIDER_COLOR, height=1),
                     ft.Text("Лог выполнения:", size=14, weight=ft.FontWeight.BOLD, color=TEXT_COLOR),
                     script_log_box,
-                    script_save_buttons,
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 scroll=ft.ScrollMode.AUTO,
@@ -1083,19 +1158,29 @@ def main(page: ft.Page):
     )
 
     async def pick_layout_file(e):
-        files = await file_picker.pick_files(
-            allow_multiple=False,
-            allowed_extensions=["txt", "md", "py", "js", "json", "csv", "yaml", "yml", "log"],
-        )
+        if is_android:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.ANY,
+                with_data=True,
+            )
+        else:
+            files = await file_picker.pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["txt", "md", "py", "js", "json", "csv", "yaml", "yml", "log"],
+                with_data=True,
+            )
         if files:
             f = files[0]
-            if f.path and os.path.exists(f.path):
-                with open(f.path, "r", encoding="utf-8", errors="replace") as fp:
-                    layout_content_field.value = fp.read()
-                parent_dir = os.path.dirname(f.path)
+            content = _read_picked_text(f)
+            if content is not None:
+                layout_content_field.value = content
+                file_path = getattr(f, "path", "") or ""
+                parent_dir = os.path.dirname(file_path) if file_path else ""
                 layout_source.update(
                     {
-                        "path": f.path,
+                        "path": file_path,
                         "dir": parent_dir,
                         "name": f.name,
                         "is_cache": _is_cache_or_temp_dir(parent_dir),
@@ -1105,6 +1190,8 @@ def main(page: ft.Page):
                 layout_filename_field.value = os.path.splitext(f.name)[0] or "layout"
                 layout_log.value = f"Загружен файл: {f.name}\n"
                 page.update()
+            else:
+                show_snack(f"Не удалось прочитать файл {f.name}")
 
     def load_sample_layout(e):
         layout_source.update({"path": "", "dir": "", "name": "example.md", "is_cache": False})
@@ -1115,7 +1202,7 @@ def main(page: ft.Page):
         page.update()
 
     def make_typeset_handler(fmt):
-        def handler(e):
+        async def handler(e):
             try:
                 _pop_recent_created_files()
                 raw = layout_content_field.value
@@ -1129,13 +1216,22 @@ def main(page: ft.Page):
                     )
                     layout_save_buttons.controls = []
                     page.update()
-                    execute_user_script(
+                    logs, recorded = await asyncio.to_thread(
+                        run_user_script_sync,
                         raw,
-                        log_layout,
-                        target_dir=target_dir,
-                        source_path=layout_source["path"],
-                        on_files_ready=lambda items: populate_save_buttons(layout_save_buttons, items),
+                        target_dir,
+                        layout_source["path"],
                     )
+                    if logs:
+                        layout_log.value += "\n".join(logs) + "\n"
+                    if recorded:
+                        populate_save_buttons(layout_save_buttons, recorded, log_target=layout_log)
+                        if any(not item["in_target_dir"] for item in recorded):
+                            show_snack(f"Файл готов! Нажмите «Сохранить {recorded[0]['filename']} в...»")
+                        else:
+                            show_snack(f"Сохранено: {recorded[0]['filename']}")
+                    else:
+                        page.update()
                     return
 
                 base = os.path.splitext(layout_filename_field.value.strip() or "layout")[0]
@@ -1157,26 +1253,36 @@ def main(page: ft.Page):
                 else:
                     res = create_txt(t, txt, lst, tbl, fname, target_dir=target_dir)
                 layout_log.value = f"{res}\n"
-                populate_save_buttons(layout_save_buttons, _pop_recent_created_files())
+                populate_save_buttons(layout_save_buttons, _pop_recent_created_files(), log_target=layout_log)
                 show_snack(res)
             except Exception as ex:
                 layout_log.value = f"❌ Ошибка: {ex}\n"
                 show_snack(f"Ошибка: {ex}")
+                page.update()
 
         return handler
 
-    def run_layout_as_script(e):
+    async def run_layout_as_script(e):
         target_dir, _ = get_effective_target_dir(layout_source)
         layout_log.value = f"Выполнение... (целевая папка: {target_dir})\n"
         layout_save_buttons.controls = []
         page.update()
-        execute_user_script(
+        logs, recorded = await asyncio.to_thread(
+            run_user_script_sync,
             layout_content_field.value,
-            log_layout,
-            target_dir=target_dir,
-            source_path=layout_source["path"],
-            on_files_ready=lambda items: populate_save_buttons(layout_save_buttons, items),
+            target_dir,
+            layout_source["path"],
         )
+        if logs:
+            layout_log.value += "\n".join(logs) + "\n"
+        if recorded:
+            populate_save_buttons(layout_save_buttons, recorded, log_target=layout_log)
+            if any(not item["in_target_dir"] for item in recorded):
+                show_snack(f"Файл готов! Нажмите «Сохранить {recorded[0]['filename']} в...»")
+            else:
+                show_snack(f"Сохранено: {recorded[0]['filename']}")
+        else:
+            page.update()
 
     dropzone_card = ft.Container(
         bgcolor=DROPZONE_BG,
@@ -1273,10 +1379,10 @@ def main(page: ft.Page):
                             ft.Text("Формат и экспорт", size=16, weight=ft.FontWeight.BOLD, color=TEXT_COLOR),
                             layout_filename_field,
                             layout_export_row,
+                            layout_save_buttons,
                             ft.Divider(color=DIVIDER_COLOR, height=1),
                             ft.Text("Результат верстки:", size=14, weight=ft.FontWeight.BOLD, color=TEXT_COLOR),
                             layout_log_box,
-                            layout_save_buttons,
                         ],
                     ),
                 ],
@@ -1300,10 +1406,10 @@ def main(page: ft.Page):
                     layout_content_field,
                     layout_filename_field,
                     layout_export_row,
+                    layout_save_buttons,
                     ft.Divider(color=DIVIDER_COLOR, height=1),
                     ft.Text("Результат верстки:", size=14, weight=ft.FontWeight.BOLD, color=TEXT_COLOR),
                     layout_log_box,
-                    layout_save_buttons,
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 scroll=ft.ScrollMode.AUTO,
@@ -1395,15 +1501,37 @@ def main(page: ft.Page):
             page.update()
             return
         try:
+            target_resolved = resolve_save_dir(settings["default_dir"], is_android=is_android)
+            if _dir_is_writable(target_resolved):
+                settings_log.value = f"Доступ уже разрешён. Папка готова к записи: {target_resolved}"
+                show_snack("Доступ уже разрешён.")
+                page.update()
+                return
+
             status = await ph.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
-            if status == fph.PermissionStatus.GRANTED:
-                settings_log.value = "Разрешение на запись во внешнее хранилище получено."
+            if status != fph.PermissionStatus.GRANTED:
+                try:
+                    storage_status = await ph.request(fph.Permission.STORAGE)
+                    if storage_status == fph.PermissionStatus.GRANTED:
+                        status = storage_status
+                except Exception:
+                    pass
+
+            if _dir_is_writable(target_resolved):
+                settings_log.value = f"Разрешение получено — прямая запись в {target_resolved} активна."
                 show_snack("Разрешение получено.")
+            elif status == fph.PermissionStatus.GRANTED:
+                settings_log.value = (
+                    f"Разрешение выдано, но папка {target_resolved} недоступна для прямой записи. "
+                    "Используйте кнопку «Сохранить ... в...»."
+                )
+                show_snack("Используйте «Сохранить ... в...».")
             else:
                 settings_log.value = (
-                    f"Статус разрешения: {status}. Вы всегда можете выбрать папку через «Сохранить ... в...»."
+                    f"Статус разрешения: {status}. Включите «Доступ ко всем файлам» для PyDocx в настройках Android "
+                    "или сохраняйте файлы кнопкой «Сохранить ... в...»."
                 )
-                show_snack("Разрешение не получено. Используйте «Сохранить ... в...».")
+                show_snack("Разрешение не выдано — используйте «Сохранить ... в...».")
         except Exception as ex:
             settings_log.value = f"Ошибка при запросе разрешения: {ex}"
         page.update()
